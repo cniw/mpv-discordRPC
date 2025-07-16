@@ -7,6 +7,10 @@
 local options = require 'mp.options'
 local msg = require 'mp.msg'
 
+local animeCache = {}
+local lastAnimeTitle = nil
+local urlDecodedFilename = nil
+
 -- set [options]
 local o = {
 	rpc_wrapper = "lua-discordRPC",
@@ -18,11 +22,9 @@ local o = {
 	-- value >= 1 second, if use lua-discordRPC,
 	-- value >= 3 second, if use pypresence (for the python3::asyncio process),
 	-- value <= 15 second, because discord-rpc updates every 15 seconds.
-	playlist_info = "yes",
+	playlist_info = "no",
 	-- Valid value to set `playlist_info`: (yes|no)
-	hide_url = "no",
-	-- Valid value to set `hide_url`: (yes|no)
-	loop_info = "yes",
+	loop_info = "no",
 	-- Valid value to set `loop_info`: (yes|no)
 	cover_art = "yes",
 	-- Valid value to set `cover_art`: (yes|no)
@@ -36,6 +38,9 @@ local o = {
 	-- Valid value to set `key_toggle`: same as valid value for mpv key binding.
 	-- You also can set it in input.conf by adding this next line (without double quote).
 	-- "D script-binding mpv_discordRPC/active-toggle"
+	anime_scraping = "yes"
+	-- Enables scraping of anime cover art, titles, and genres from Jikan API
+	-- Valid values to set `anime_scraping`: (yes|no)
 }
 options.read_options(o)
 
@@ -52,6 +57,132 @@ local mpv_version = mp.get_property("mpv-version"):sub(5)
 
 -- set `startTime`
 local startTime = os.time(os.date("*t"))
+
+local function extractAnimeInfo(filename)
+	-- Remove file extension
+	local nameOnly = filename:gsub("%.%w+$", "")
+	local patterns = {
+		-- [Group] Title - S##E## [Quality]
+		"^%[([^%]]+)%]%s*(.-)%s*%-%s*(S%d+E%d+[v%d]*)%s*%[",
+		-- [Group] Title S##E## [Quality] (no dash)
+		"^%[([^%]]+)%]%s*(.-)%s+(S%d+E%d+[v%d]*)%s*%[",
+		-- [Group] Title - S##E## (Quality)
+		"^%[([^%]]+)%]%s*(.-)%s*%-%s*(S%d+E%d+[v%d]*)%s*%(",
+		-- [Group] Title S##E## (Quality) (no dash)
+		"^%[([^%]]+)%]%s*(.-)%s+(S%d+E%d+[v%d]*)%s*%(",
+		-- [Group] Title - S##E##
+		"^%[([^%]]+)%]%s*(.-)%s*%-%s*(S%d+E%d+[v%d]*)",
+		-- [Group] Title S##E## (no dash)
+		"^%[([^%]]+)%]%s*(.-)%s+(S%d+E%d+[v%d]*)$",
+		-- [Group] Title - Episode [Quality]
+		"^%[([^%]]+)%]%s*(.-)%s*%-%s*(%d+[v%d]*)%s*%[",
+		-- [Group] Title Episode [Quality] (no dash - like Beatrice-Raws)
+		"^%[([^%]]+)%]%s*(.-)%s+(%d+[v%d]*)%s*%[",
+		-- [Group] Title - Episode (Quality)
+		"^%[([^%]]+)%]%s*(.-)%s*%-%s*(%d+[v%d]*)%s*%(",
+		-- [Group] Title Episode (Quality) (no dash)
+		"^%[([^%]]+)%]%s*(.-)%s+(%d+[v%d]*)%s*%(",
+		-- [Group] Title - Episode
+		"^%[([^%]]+)%]%s*(.-)%s*%-%s*(%d+[v%d]*)",
+		-- [Group] Title Episode (no dash)
+		"^%[([^%]]+)%]%s*(.-)%s+(%d+[v%d]*)$",
+		-- [Group] Title - Special (combined: OVA|OAD|ONA|Movie|Special)
+		"^%[([^%]]+)%]%s*(.-)%s*%-%s*(OVA|OAD|ONA|Movie|Special)",
+		-- [Group] Title Special (no dash, combined: OVA|OAD|ONA|Movie|Special)
+		"^%[([^%]]+)%]%s*(.-)%s+(OVA|OAD|ONA|Movie|Special)",
+		-- Title - S##E## [Quality]
+		"^(.-)%s*%-%s*(S%d+E%d+[v%d]*)%s*%[",
+		-- Title S##E## [Quality] (no dash)
+		"^(.-)%s+(S%d+E%d+[v%d]*)%s*%[",
+		-- Title - S##E## (Quality)
+		"^(.-)%s*%-%s*(S%d+E%d+[v%d]*)%s*%(",
+		-- Title S##E## (Quality) (no dash)
+		"^(.-)%s+(S%d+E%d+[v%d]*)%s*%(",
+		-- Title - S##E##
+		"^(.-)%s*%-%s*(S%d+E%d+[v%d]*)$",
+		-- Title S##E## (no dash)
+		"^(.-)%s+(S%d+E%d+[v%d]*)$",
+		-- Title - Episode (Quality)
+		"^(.-)%s*%-%s*(%d+[v%d]*)%s*%(",
+		-- Title Episode (Quality) (no dash)
+		"^(.-)%s+(%d+[v%d]*)%s*%(",
+		-- Title - Episode [Quality]
+		"^(.-)%s*%-%s*(%d+[v%d]*)%s*%[",
+		-- Title Episode [Quality] (no dash)
+		"^(.-)%s+(%d+[v%d]*)%s*%[",
+		-- Title - Episode
+		"^(.-)%s*%-%s*(%d+[v%d]*)$",
+		-- Title Episode (no dash)
+		"^(.-)%s+(%d+[v%d]*)$",
+		-- Title - Special (combined: OVA|OAD|ONA|Movie|Special)
+		"^(.-)%s*%-%s*(OVA|OAD|ONA|Movie|Special)"
+	}
+
+	for _, pattern in ipairs(patterns) do
+		local group, title, episode = nameOnly:match(pattern)
+
+		-- Handle patterns with release groups (3 captures)
+		if title and episode then
+			title = title:gsub("^%s*(.-)%s*$", "%1") -- Trim
+			title = title:gsub("_", " ")          -- Replace underscores
+			return {
+				title = title,
+				episode = episode
+			}
+			-- Handle patterns without release groups (2 captures)
+		elseif group and title and not episode then
+			group = group:gsub("^%s*(.-)%s*$", "%1")
+			group = group:gsub("_", " ")
+			return {
+				title = group,
+				episode = title -- In this case, 'title' variable contains the episode
+			}
+		end
+	end
+
+	return nil
+end
+
+
+local function getAnimeData(animeTitle)
+	if not animeTitle or animeTitle == "" then
+		return nil
+	end
+
+	-- Check cache first
+	if animeCache[animeTitle] then
+		return animeCache[animeTitle]
+	end
+
+	local utils = require "mp.utils"
+
+	local encodedTitle = animeTitle:gsub(" ", "%%20")
+	local url = string.format("https://api.jikan.moe/v4/anime?q=%s&limit=1", encodedTitle)
+	local result = utils.subprocess({
+		args = { "curl", "-s", url },
+		capture_stdout = true,
+		capture_stderr = true
+	})
+
+	if result.status == 0 and result.stdout then
+		local data = utils.parse_json(result.stdout)
+		if data and data.data and #data.data > 0 then
+			lastAnimeTitle = animeTitle
+			animeCache[animeTitle] = data.data[1]
+			return data.data[1]
+		end
+	end
+
+	return nil
+end
+
+local function urlDecode(str)
+	str = str:gsub("+", " ")
+	str = str:gsub("%%(%x%x)", function(hex)
+		return string.char(tonumber(hex, 16))
+	end)
+	return str
+end
 
 local function main()
 	-- set `details`
@@ -99,7 +230,8 @@ local function main()
 		-- set `playlist_info`
 		local playlist = ""
 		if o.playlist_info == "yes" then
-			playlist = (" - Playlist: [%s/%s]"):format(mp.get_property("playlist-pos-1"), mp.get_property("playlist-count"))
+			playlist = (" - Playlist: [%s/%s]"):format(mp.get_property("playlist-pos-1"),
+				mp.get_property("playlist-count"))
 		end
 		-- set `loop_info`
 		local loop = ""
@@ -171,26 +303,55 @@ local function main()
 	local stream = mp.get_property("stream-path")
 	if url ~= nil then
 		-- checking protocol: http, https
-		if string.match(url, "^https?://.*") ~= nil and o.hide_url == "no"  then
+		if string.match(url, "^https?://.*") ~= nil then
 			largeImageKey = "mpv_stream"
-			largeImageText = url
-		elseif o.hide_url == "yes" then
-			largeImageKey = "mpv_stream"
-			-- will use mpv_version set previously
+			if string.len(url) < 128 then
+				largeImageText = url
+			end
+			if o.anime_scraping == "yes" and (string.match(url, "%.mkv$") or string.match(url, "%.mp4$") or string.match(url, "%.avi$") or string.match(url, "%.webm$")) then
+				local encodedFilename = lastAnimeTitle or url:match("([^/]+)$")
+
+				if encodedFilename ~= lastAnimeTitle then
+					urlDecodedFilename = urlDecode(encodedFilename)
+
+					lastAnimeTitle = extractAnimeInfo(urlDecodedFilename).title
+				end
+			end
 		end
 		-- checking site: YouTube, Crunchyroll, SoundCloud, LISTEN.moe
 		if string.match(url, "www.youtube.com/watch%?v=([a-zA-Z0-9-_]+)&?.*$") ~= nil or string.match(url, "youtu.be/([a-zA-Z0-9-_]+)&?.*$") ~= nil then
-			largeImageKey = "youtube"	-- alternative "youtube_big" or "youtube-2"
+			largeImageKey = "youtube" -- alternative "youtube_big" or "youtube-2"
 			largeImageText = "YouTube"
 		elseif string.match(url, "www.crunchyroll.com/.+/.*-([0-9]+)??.*$") ~= nil then
-			largeImageKey = "crunchyroll"	-- alternative "crunchyroll_big"
+			largeImageKey = "crunchyroll" -- alternative "crunchyroll_big"
 			largeImageText = "Crunchyroll"
 		elseif string.match(url, "soundcloud.com/.+/.*$") ~= nil then
-			largeImageKey = "soundcloud"	-- alternative "soundcloud_big"
+			largeImageKey = "soundcloud" -- alternative "soundcloud_big"
 			largeImageText = "SoundCloud"
 		elseif string.match(url, "listen.moe/.*stream$") ~= nil or string.match(url, "listen.moe/.*opus$") ~= nil or string.match(url, "listen.moe/.*fallback$") ~= nil or string.match(url, "listen.moe/.*m3u$") ~= nil then
-			largeImageKey = "listen_moe"	-- alternative "listen_moe_big"
+			largeImageKey = "listen_moe" -- alternative "listen_moe_big"
 			largeImageText = string.match(url, "kpop") ~= nil and "LISTEN.moe - KPOP" or "LISTEN.moe - JPOP"
+		end
+	end
+	if o.anime_scraping == "yes" then
+		-- Set Cover as Anime Poster if title can be extracted from filename
+		local animeData = nil
+		local animeInfo = extractAnimeInfo(urlDecodedFilename or details)
+		if animeInfo and animeInfo.title then
+			animeData = getAnimeData(animeInfo.title)
+		end
+		if animeInfo and animeData and animeData.images then
+			largeImageKey = animeData.images.webp.large_image_url or animeData.images.jpg.large_image_url
+			largeImageText = animeData.title_english or animeData.title
+			details = string.format("%s - %s", animeInfo.title, animeInfo.episode)
+			if animeData.genres and animeData.genres[1] and animeData.genres[2] and animeData.genres[3] then
+				state = string.format("Genre: %s, %s, %s", animeData.genres[1].name, animeData.genres[2].name,
+					animeData.genres[3].name)
+			elseif animeData.genres and animeData.genres[1] and animeData.genres[2] then
+				state = string.format("Genre: %s, %s", animeData.genres[1].name, animeData.genres[2].name)
+			elseif animeData.genres and animeData.genres[1] then
+				state = string.format("Genre: %s", animeData.genres[1].name)
+			end
 		end
 	end
 	-- set `presence`
@@ -240,14 +401,16 @@ local function main()
 		pythonPath = mp.get_script_directory() .. "/" .. o.rpc_wrapper .. ".py"
 		lib = package.cpath:match("%p[\\|/]?%p(%a+)")
 		if lib == "dll" then
-			pythonPath = pythonPath:gsub("/","\\\\")
+			pythonPath = pythonPath:gsub("/", "\\\\")
 		end
 		-- run Rich Presence with pypresence
 		local todo = idle and "idle" or "not-idle"
-		local command = ('python3 "%s" "%s" "%s" "%s" "%s" "%s" "%s" "%s" "%s" "%s" "%s"'):format(pythonPath, todo, presence.state, presence.details, math.floor(startTime), math.floor(timeUp), presence.largeImageKey, presence.largeImageText, presence.smallImageKey, presence.smallImageText, o.periodic_timer)
+		local command = ('python "%s" "%s" "%s" "%s" "%s" "%s" "%s" "%s" "%s" "%s" "%s"'):format(pythonPath, todo,
+			presence.state, presence.details, math.floor(startTime), math.floor(timeUp), presence.largeImageKey,
+			presence.largeImageText, presence.smallImageKey, presence.smallImageText, o.periodic_timer)
 		mp.register_event('shutdown', function()
 			todo = "shutdown"
-			command = ('python3 "%s" "%s"'):format(pythonPath, todo)
+			command = ('python "%s" "%s"'):format(pythonPath, todo)
 			io.popen(command)
 			os.exit()
 		end)
@@ -279,7 +442,7 @@ mp.add_key_binding(o.key_toggle, "active-toggle", function()
 		mp.osd_message(("[%s] Status: %s"):format(script_info.name, status))
 		msg.info(string.format("Status: %s", status))
 	end,
-	{repeatable=false})
+	{ repeatable = false })
 
 -- run `main` function
 mp.add_periodic_timer(o.periodic_timer, main)
