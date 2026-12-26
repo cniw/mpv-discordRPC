@@ -14,6 +14,8 @@ typedef struct DiscordRichPresence {
     const char* partyId;        /* max 128 bytes */
     int partySize;
     int partyMax;
+    int partyPrivacy; /* only in discord-rpc builds newer than v3.4.0 */
+    int reserved;     /* explicit padding, so it is zeroed: v3.4.0 reads matchSecret here */
     const char* matchSecret;    /* max 128 bytes */
     const char* joinSecret;     /* max 128 bytes */
     const char* spectateSecret; /* max 128 bytes */
